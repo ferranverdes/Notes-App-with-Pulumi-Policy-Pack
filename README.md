@@ -2,7 +2,7 @@
 
 ## ⚡ TLDR
 
-This repository extends the original [Notes App][1] by adding:
+This repository conceptually extends the original [Notes App][1] by adding:
 
 * A **Pulumi Policy Pack** introduces lightweight governance over Cloud Run, Cloud SQL, and Artifact Registry.  
 * The repository cleanly separates application code, infrastructure, and policies to keep the workflow organised.  
@@ -64,7 +64,6 @@ Running the pipeline, GitLab:
 1. Installs dependencies in the `policies` folder.  
 2. Executes Pulumi with the Policy Pack.  
 3. Blocks deployments on **mandatory** violations and warns on **advisories**:
-
     ![Pipeline policy warning][2]
 
 This ensures consistent, validated infrastructure across environments.
