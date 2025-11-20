@@ -1,0 +1,4 @@
+config:
+  gcp:project: notes-dev-139732
+  gcp:region: europe-west1
+  env: development

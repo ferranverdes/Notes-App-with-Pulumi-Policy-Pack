@@ -1,0 +1,135 @@
+# Define the high-level pipeline stages and their execution order
+stages:
+  - test
+  - build
+  - deploy
+
+# Run the automated tests of the application
+test:
+  stage: test
+  image: node:22-alpine
+  variables:
+    NODE_ENV: "test"
+    DATABASE_URL: "file:./test.db"
+  cache: # stores files between pipelines to speed up future job runs
+    key: # defines when a cache can be reused or needs to be regenerated
+      files: [app/package-lock.json] # refresh cache when lockfile changes
+    paths: # lists the folders that will actually be cached
+      - app/node_modules/ # cache installed modules
+      - app/.npm/ # cache npm package tarballs
+    policy: pull-push # pull existing cache before job; update it after completion
+  before_script:
+    - cd app
+  script:
+    - npm ci --cache .npm --prefer-offline # install deps using cached packages when available
+    - npm test -- --ci # npm stops parsing flags; runs Jest in CI mode
+
+# Build infrastructure and the app image using Pulumi
+build:
+  stage: build
+  image: pulumi/pulumi-nodejs:3.205.0
+  rules: # define when this job should run and can set variables per condition
+    - if: '$CI_COMMIT_BRANCH == "main"'
+      variables: { TARGET_ENV: "staging" }
+    - if: '$CI_COMMIT_BRANCH == "dev"'
+      variables: { TARGET_ENV: "development" }
+    - if: '$CI_COMMIT_BRANCH == "prod"'
+      variables: { TARGET_ENV: "production" }
+  environment: # links this job to a deploy environment in GitLab (dev/stage/prod)
+    name: $TARGET_ENV # defines the deployment environment so GitLab injects environment-scoped variables
+  services: # define extra helper containers available during this job (i.e., Docker)
+    - docker:28.5.1-dind
+  variables:
+    DOCKER_TLS_CERTDIR: "" # disable TLS → simpler for local DinD
+    DOCKER_HOST: "tcp://docker:2375"
+  cache:
+    key:
+      files: [environments/package-lock.json]
+    paths:
+      - environments/node_modules/
+      - environments/build/.npm/
+      - policies/node_modules/
+      - policies/.npm/
+    policy: pull-push
+  before_script:
+    - cd policies
+    - npm ci --cache .npm --prefer-offline
+    - cd ../environments
+    - echo "$GOOGLE_CREDENTIALS_B64" | base64 -d > ./credentials/service-account-key.json
+    - export GOOGLE_APPLICATION_CREDENTIALS="$(pwd)/credentials/service-account-key.json"
+    - cd build
+  script:
+    - npm ci --cache .npm --prefer-offline
+    - pulumi stack select "$CI_COMMIT_BRANCH" || pulumi stack init "$CI_COMMIT_BRANCH" --non-interactive # temporary safeguard! remove 'stack init' once all env stacks are created
+    - pulumi up --yes --policy-pack ../../policies
+    - echo "IMAGE_NAME=$(pulumi stack output imageName)" > build.env
+    - echo "IMAGE_DIGEST=$(pulumi stack output repoDigest)" >> build.env
+  artifacts: # define files to be passed between jobs (e.g. env vars, binaries, reports)
+    reports: # mark artifacts that GitLab can parse or reuse in a special way
+      dotenv: environments/build/build.env # tells GitLab to load env vars from this file into downstream jobs
+
+# Deploy the previously built artifacts/infrastructure
+deploy:
+  stage: deploy
+  image: pulumi/pulumi-nodejs:3.205.0
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+      variables: { TARGET_ENV: "staging" }
+    - if: '$CI_COMMIT_BRANCH == "dev"'
+      variables: { TARGET_ENV: "development" }
+    - if: '$CI_COMMIT_BRANCH == "prod"'
+      variables: { TARGET_ENV: "production" }
+  environment:
+    name: $TARGET_ENV
+  needs: # declares dependencies so this job can use artifacts from others and run earlier
+    - job: build # allows this job to start as soon as 'build' finishes and access its artifacts
+  cache:
+    key:
+      files:
+        - environments/package-lock.json
+        - policies/package-lock.json
+    paths:
+      - environments/node_modules/
+      - environments/deploy/.npm/
+      - policies/node_modules/
+      - policies/.npm/
+    policy: pull-push
+  before_script:
+    - cd policies
+    - npm ci --cache .npm --prefer-offline
+    - cd ../environments
+    - echo "$GOOGLE_CREDENTIALS_B64" | base64 -d > ./credentials/service-account-key.json
+    - export GOOGLE_APPLICATION_CREDENTIALS="$(pwd)/credentials/service-account-key.json"
+    - cd deploy
+  script:
+    - npm ci --cache .npm --prefer-offline
+    - pulumi stack select "$CI_COMMIT_BRANCH" || pulumi stack init "$CI_COMMIT_BRANCH" --non-interactive # temporary safeguard! remove 'stack init' once all env stacks are created
+    - pulumi up --yes --policy-pack ../../policies
+    - echo "GCP_PROJECT=$(pulumi stack output project)" > deploy.env
+    - echo "GCP_REGION=$(pulumi stack output region)" >> deploy.env
+    - echo "SEED_JOB_NAME=$(pulumi stack output seedJobName)" >> deploy.env
+    - echo "CLOUD_RUN_URL=$(pulumi stack output cloudRunUrl)" >> deploy.env
+  artifacts:
+    reports:
+      dotenv: environments/deploy/deploy.env
+
+# Trigger a Cloud Run job that inserts fake data into the database
+seed_database:
+  stage: deploy
+  image: google/cloud-sdk:546.0.0-slim
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+      variables: { TARGET_ENV: "staging" }
+    - if: '$CI_COMMIT_BRANCH == "dev"'
+      variables: { TARGET_ENV: "development" }
+  environment:
+    name: $TARGET_ENV
+  needs:
+    - job: deploy
+  before_script:
+    - cd environments
+    - echo "$GOOGLE_CREDENTIALS_B64" | base64 -d > ./credentials/service-account-key.json
+    - gcloud auth activate-service-account --key-file=./credentials/service-account-key.json
+    - gcloud config set project "$GCP_PROJECT"
+  script:
+    - gcloud run jobs execute "$SEED_JOB_NAME" --region="$GCP_REGION" --wait

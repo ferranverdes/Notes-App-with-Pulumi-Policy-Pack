@@ -1,0 +1,4 @@
+config:
+  gcp:project: notes-stage-115648
+  gcp:region: europe-west1
+  env: staging
